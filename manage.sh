@@ -142,10 +142,143 @@ get_local_cpamp_version() {
     echo "$ver"
 }
 
+CPAMP_REPO=cpamp-hq/cpamp
+CPAMP_RELEASES="https://github.com/$CPAMP_REPO/releases"
+
+valid_cpamp_asset() {
+    [[ $1 =~ ^v1\.[0-9]+\.[0-9]+$ &&
+       $2 == "cpa-manager-plus_${1}_linux_${CPAMP_ARCH}.tar.gz" &&
+       $3 == "$CPAMP_RELEASES/download/$1/$2" ]]
+}
+
+resolve_cpamp_v1() {
+    local json result html tag name url assets page
+    # API 成功但缺包时不再用 HTML 绕过 draft/prerelease 标记。
+    if command -v python3 >/dev/null &&
+       json=$(curl -fsSL -m 20 "https://api.github.com/repos/$CPAMP_REPO/releases?per_page=100") &&
+       result=$(printf '%s' "$json" | python3 -c '
+import json, re, sys
+arch, base = sys.argv[1:]
+try:
+    rows = json.load(sys.stdin)
+except ValueError:
+    sys.exit(1)
+if not isinstance(rows, list):
+    sys.exit(1)
+choices = []
+for row in rows:
+    tag = row.get("tag_name", "")
+    if row.get("draft") or row.get("prerelease") or not re.fullmatch(r"v1\.\d+\.\d+", tag):
+        continue
+    name = f"cpa-manager-plus_{tag}_linux_{arch}.tar.gz"
+    url = f"{base}/download/{tag}/{name}"
+    if any(a.get("name")==name and a.get("browser_download_url")==url for a in row.get("assets") or []):
+        choices.append((tuple(map(int,tag[1:].split("."))), tag, name, url))
+if choices:
+    _, tag, name, url = max(choices)
+    print("|".join([tag,name,url,tag]))
+' "$CPAMP_ARCH" "$CPAMP_RELEASES"); then
+        [[ -n $result ]] || return 1
+        echo "$result"
+        return
+    fi
+
+    for page in '' '?page=2' '?page=3'; do
+        html=$(curl -fsSL -m 15 "$CPAMP_RELEASES$page") || return 1
+        while read -r tag; do
+            [[ $tag =~ ^v1\.[0-9]+\.[0-9]+$ ]] || continue
+            name="cpa-manager-plus_${tag}_linux_${CPAMP_ARCH}.tar.gz"
+            url="$CPAMP_RELEASES/download/$tag/$name"
+            assets=$(curl -fsSL -m 15 "$CPAMP_RELEASES/expanded_assets/$tag") || continue
+            if grep -Fq "href=\"${url#https://github.com}\"" <<<"$assets"; then
+                echo "$tag|$name|$url|$tag"
+                return
+            fi
+        done < <(printf '%s' "$html" | awk 'BEGIN{RS="</section>"} !/Pre-release|Prerelease|Draft/' |
+            grep -oE "/$CPAMP_REPO/releases/tag/v1[.][0-9]+[.][0-9]+\"" | cut -d/ -f6 | tr -d '"' | awk '!seen[$0]++')
+    done
+    return 1
+}
+
+# 只接受官方默认系统服务和外部 CPA。保留官方状态目录用于显式回退。
+check_v1_service() {
+    local pid exe path fd
+    [[ $(uname -s) == Linux && $EUID == 0 && -d /run/systemd/system ]] || return 1
+    for path in /opt/cpamp /var/lib/cpamp-v2-upgrade /opt/cpa-manager-plus/cpa; do
+        [[ ! -e $path && ! -L $path ]] || return 1
+    done
+    [[ $(systemctl show -p LoadState --value cpamp.service) == not-found ]] || return 1
+    systemctl is-active --quiet cpa-manager-plus.service || return 1
+    pid=$(systemctl show -p MainPID --value cpa-manager-plus.service) || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ ]] || return 1
+    exe=$(readlink "/proc/$pid/exe") || return 1
+    [[ $exe =~ ^/opt/cpa-manager-plus/runtime/cpa-manager-plus_v1\.[0-9]+\.[0-9]+_linux_${CPAMP_ARCH}/cpa-manager-plus$ ]] || return 1
+    [[ $(readlink -f "$exe") == "$exe" && -f /opt/cpa-manager-plus/data/usage.sqlite ]] || return 1
+    # 新版安装器也可只写 config.json。核实正在使用的数据库，不猜测配置。
+    [[ $(readlink -f /opt/cpa-manager-plus/data) == /opt/cpa-manager-plus/data &&
+       ! -L /opt/cpa-manager-plus/data/usage.sqlite &&
+       -s /opt/cpa-manager-plus/data/data.key && ! -L /opt/cpa-manager-plus/data/data.key ]] || return 1
+    for fd in "/proc/$pid/fd/"*; do
+        if [[ $(readlink "$fd") == /opt/cpa-manager-plus/data/usage.sqlite ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+fetch_native() {
+    local dir=$1 hash name="cpamp-native-v2_v2.0.2_linux_${CPAMP_ARCH}.tar.gz"
+    case $CPAMP_ARCH in
+        amd64) hash=3e23752235d1e5a712c12813f2505f082546ff23ebc3090602a4213104987e79 ;;
+        arm64) hash=257cb283350c4e837d765bed290fdabf59e262e19c0bce07f9b6c0a316ced9ce ;;
+        *) return 1 ;;
+    esac
+    curl -fsSL --proto '=https' -m 600 "$CPAMP_RELEASES/download/v2.0.2/$name" -o "$dir/native.tgz" || return 1
+    echo "$hash  $dir/native.tgz" | sha256sum -c - || return 1
+    tar -xzf "$dir/native.tgz" -C "$dir" --no-same-owner || return 1
+}
+
+migrate_cpamp() (
+    local dir ctl answer
+    check_v1_service || {
+        log_err "仅支持 root、默认 /opt/cpa-manager-plus 系统级 systemd、独立外部 CPA、全新目标和状态目录。请检查部署或按官方指南处理。"
+        return 1
+    }
+    dir=$(mktemp -d /var/tmp/cpamp-v2.XXXXXXXX) || return 1
+    trap 'rm -rf -- "$dir"' EXIT
+    fetch_native "$dir" || return 1
+    ctl=$(find "$dir" -type f -name cpampctl) || return 1
+    [[ -x $ctl && -x ${ctl%/*}/bin/cpamp ]] || return 1
+    local -a plan=(env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root "$ctl" migrate-from-v1
+        --from-home /opt/cpa-manager-plus --from-data-dir /opt/cpa-manager-plus/data
+        --http-addr 127.0.0.1:18317 --home /opt/cpamp --state-dir /var/lib/cpamp-v2-upgrade)
+    "${plan[@]}" || return 1
+    log_warn "仅监听 127.0.0.1:18317，需 SSH 隧道或本机访问。确认源为 1.x、外部 CPA v8、已验证离线全量备份且磁盘充足。将停服迁移，回退不会同步 v2 写入。"
+    read -r -p "输入 MIGRATE-1-TO-2 执行，否则只预演: " answer || answer=''
+    [[ $answer == MIGRATE-1-TO-2 ]] || return 0
+    check_v1_service || return 1
+    trap - EXIT
+    log_warn "保留已校验工具。必要时核对 manifest 后回退: $ctl migrate-from-v1 --state-dir /var/lib/cpamp-v2-upgrade --rollback"
+    "${plan[@]}" --confirm || {
+        log_err "迁移未完成。检查官方输出和状态，勿手动重启旧服务或复用新库。"
+        return 1
+    }
+    log_info "按官方输出完成 Upgrade UI 验收，不要执行 initialize。"
+)
+
+
+guard_legacy() {
+    if [[ -e /opt/cpamp || -L /opt/cpamp || -e /var/lib/cpamp-v2-upgrade || -L /var/lib/cpamp-v2-upgrade ]]; then
+        log_err "发现 v2 或迁移状态，禁止操作旧版。请使用官方 cpampctl。"
+        return 1
+    fi
+}
+
 # 动态解析 GitHub 最新拥有可用二进制包的 Release
 # 输出格式: RESOLVED_TAG|ASSET_NAME|DOWNLOAD_URL|FIRST_TAG
-resolve_release_asset() {
+resolve_cpa_asset() {
     local repo="$1"
+    [[ $repo == router-for-me/CLIProxyAPI ]] || return 1
     local arch_regex="$2"
     local variant="${3:-default}"
     local api_url="${GH_PROXY}https://api.github.com/repos/${repo}/releases?per_page=10"
@@ -342,7 +475,7 @@ install_cpa() {
     # 获取最新拥有可用资产包的 Release
     log_info "正在获取 CPA 最新可用 Release 版本与安装包..."
     local RESOLVED
-    RESOLVED=$(resolve_release_asset "router-for-me/CLIProxyAPI" "$ARCH_REGEX" "$VARIANT" || true)
+    RESOLVED=$(resolve_cpa_asset "router-for-me/CLIProxyAPI" "$ARCH_REGEX" "$VARIANT" || true)
     if [ -z "$RESOLVED" ]; then
         log_err "获取 CPA 最新可用安装包失败，请检查网络或 GitHub 状态！"
         return 1
@@ -468,21 +601,22 @@ EOF_SVC
 
 # 4.2 一键安装 CPA Manager Plus (CPAMP)
 install_cpamp() {
+    guard_legacy || return 1
     log_step "开始全新安装 CPA Manager Plus (CPAMP)"
     log_info "将调用官方最新的一键安装器进行标准化原生部署..."
 
     local TMP_DIR
     TMP_DIR=$(mktemp -d)
-    local INSTALLER_URL="https://raw.githubusercontent.com/seakee/CPA-Manager-Plus/main/bin/install-cpamp.sh"
+    local INSTALLER_URL="https://raw.githubusercontent.com/cpamp-hq/cpamp/v1.14.15/bin/install-cpamp.sh"
     
-    if ! curl -fsSL "${GH_PROXY}${INSTALLER_URL}" -o "$TMP_DIR/install-cpamp.sh"; then
+    if ! curl -fsSL "$INSTALLER_URL" -o "$TMP_DIR/install-cpamp.sh"; then
         log_err "获取官方安装脚本失败: $INSTALLER_URL"
         rm -rf "$TMP_DIR"
         return 1
     fi
 
     chmod +x "$TMP_DIR/install-cpamp.sh"
-    bash "$TMP_DIR/install-cpamp.sh"
+    CPAMP_VERSION=v1.14.15 bash "$TMP_DIR/install-cpamp.sh"
     rm -rf "$TMP_DIR"
 
     # 安装完成后扫描 CPAMP 根目录与密钥
@@ -645,7 +779,7 @@ upgrade_cpa() {
 
     log_info "正在获取 CPA 最新可用 Release 版本与资产包..."
     local RESOLVED
-    RESOLVED=$(resolve_release_asset "router-for-me/CLIProxyAPI" "$ARCH_REGEX" "$VARIANT" || true)
+    RESOLVED=$(resolve_cpa_asset "router-for-me/CLIProxyAPI" "$ARCH_REGEX" "$VARIANT" || true)
     if [ -z "$RESOLVED" ]; then
         log_err "获取 CPA 最新可用版本失败！"
         return 1
@@ -761,6 +895,7 @@ upgrade_cpa() {
 
 # 5.2 升级 CPA Manager Plus (CPAMP)
 upgrade_cpamp() {
+    guard_legacy || return 1
     local DO_BACKUP="${1:-1}"
     log_step "准备升级 CPA Manager Plus (CPAMP)"
     if [ "$DO_BACKUP" = "1" ]; then
@@ -833,7 +968,7 @@ upgrade_cpamp() {
     if [ -n "$PID_PATH" ]; then
         local EXE_LINK
         EXE_LINK=$(readlink -f "/proc/$PID_PATH/exe" 2>/dev/null || true)
-        if is_real_binary "$EXE_LINK"; then
+        if [[ ${EXE_LINK##*/} == cpa-manager-plus ]] && is_real_binary "$EXE_LINK"; then
             CPAMP_BIN="$EXE_LINK"
             log_info "通过运行进程精准探测到 CPAMP: $CPAMP_BIN"
             local edir
@@ -935,7 +1070,7 @@ upgrade_cpamp() {
     # 获取最新拥有可用资产包的 Release
     log_info "正在获取 CPAMP 最新可用 Release 版本与资产包..."
     local RESOLVED
-    RESOLVED=$(resolve_release_asset "seakee/CPA-Manager-Plus" "$ARCH_REGEX" "default" || true)
+    RESOLVED=$(resolve_cpamp_v1 || true)
     if [ -z "$RESOLVED" ]; then
         log_err "获取 CPAMP 最新版本失败！"
         return 1
@@ -963,17 +1098,23 @@ upgrade_cpamp() {
         fi
     fi
 
+    if ! valid_cpamp_asset "$TAG" "$PKG_NAME" "$DOWNLOAD_URL" ||
+       [[ ! $LOCAL_CPAMP_VER =~ ^1\.[0-9]+\.[0-9]+$ ]] ||
+       [[ $(printf '%s\n' "$LOCAL_CPAMP_VER" "$CLEAN_VER" | sort -V | head -1) != "$LOCAL_CPAMP_VER" ]]; then
+        log_err "拒绝未知版本、跨代覆盖、降级或不匹配的 CPAMP 包。"
+        return 1
+    fi
     local TMP_DIR
     TMP_DIR=$(mktemp -d)
     log_info "正在下载: $PKG_NAME ..."
-    if ! curl -fSL --progress-bar "${GH_PROXY}${DOWNLOAD_URL}" -o "$TMP_DIR/$PKG_NAME"; then
+    if ! curl -fSL --progress-bar "$DOWNLOAD_URL" -o "$TMP_DIR/$PKG_NAME"; then
         log_err "下载失败: $DOWNLOAD_URL"
         rm -rf "$TMP_DIR"
         return 1
     fi
 
     log_info "解压新版本..."
-    tar -xzf "$TMP_DIR/$PKG_NAME" -C "$TMP_DIR"
+    tar -xzf "$TMP_DIR/$PKG_NAME" -C "$TMP_DIR" || return 1
     local NEW_BIN
     NEW_BIN=$(find "$TMP_DIR" -type f -name "cpa-manager-plus" | head -n 1)
     if [ -z "$NEW_BIN" ]; then
@@ -983,6 +1124,11 @@ upgrade_cpamp() {
     fi
     chmod +x "$NEW_BIN"
 
+    if [[ $(get_local_cpamp_version "$NEW_BIN") != "$CLEAN_VER" ]]; then
+        log_err "包内版本不匹配"
+        rm -rf "$TMP_DIR"
+        return 1
+    fi
     # 停止旧服务/进程
     if [ "$CTL" != "none" ]; then
         log_info "停止服务: $CTL stop $CPAMP_SVC_NAME"
@@ -1132,7 +1278,8 @@ prompt_backup_choice() {
 
 menu_upgrade() {
     echo -e "\n${GREEN}---- 智能升级菜单 ----${NC}"
-    echo "1. 升级全部 (CPA + CPAMP)"
+    log_warn "CPAMP 1.x 依赖 /v0/management，升级 CPA 前请确认兼容性。保留旧 CPA 请选 3。"
+    echo "1. 升级全部 (CPA + CPAMP 1.x)"
     echo "2. 仅升级 CLIProxyAPI (CPA)"
     echo "3. 仅升级 CPA Manager Plus (CPAMP)"
     echo "4. 返回上一层"
@@ -1143,6 +1290,7 @@ menu_upgrade() {
         1)
             local DO_BACKUP
             DO_BACKUP=$(prompt_backup_choice "全部 (CPA + CPAMP)")
+            guard_legacy || return 1
             upgrade_cpa "$DO_BACKUP"
             upgrade_cpamp "$DO_BACKUP"
             ;;
@@ -1200,10 +1348,12 @@ main() {
     echo "1. 智能版本升级 (支持 CPA/CPAMP、动态包名匹配、空 Release 自动回退、备份/无备份模式)"
     echo "2. 全新一键安装 (支持 CPA 原生/守护、CPAMP 标准化安装、密钥大字报输出)"
     echo "3. 退出"
-    read -r -p "请选择操作 [1-3] (默认 1): " main_choice
+    echo "4. CPAMP 1.x → 2.0.2 原生 systemd 迁移（默认仅预演）"
+    read -r -p "请选择操作 [1-4] (默认 1): " main_choice
     main_choice="${main_choice:-1}"
 
     case "$main_choice" in
+        4) migrate_cpamp || return 1 ;;
         1)
             menu_upgrade
             ;;

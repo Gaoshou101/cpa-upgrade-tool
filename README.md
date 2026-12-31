@@ -2,6 +2,16 @@
 
 CLIProxyAPI (CPA) 与 CPA Manager Plus (CPAMP) 远端 VPS 原生二进制一键安装、升级与运维综合管理工具箱。
 
+## CPAMP 升级与迁移
+
+- 保留 1.x 时运行 `bash upgrade.sh`，选 **1 → 3**。只接受同架构、版本名完全对应的稳定 1.x Linux 包，拒绝未知本地版本和降级。使用 Python 3 查询最近 100 个 Release，API 不可用时检查前三页 HTML。找不到匹配包会停止。全新安装默认用 v1.14.15 的安装器。1.x 依赖旧版 CPA 的 `/v0/management`，请固定兼容的 CPA，避免选“升级全部”。
+- 跨代迁移使用独立的 **主菜单 4**，只支持 Linux amd64/arm64、系统级 `cpa-manager-plus.service`、官方 `/opt/cpa-manager-plus/runtime/cpa-manager-plus_v1.*_linux_<架构>/` 和外部 CPA v8。需运行中的服务打开 `/opt/cpa-manager-plus/data/usage.sqlite`，同目录有 `data.key`。Docker、run.sh、用户级 systemd、托管 CPA、自定义路径和已有 v2 或迁移状态均请走[官方迁移流程](https://cpamp-docs.seakee.dev/en/operations/update.html)。不要改目录或伪装服务绕过检查。
+- 先安排停机窗口，暂停写入，停服冷备整个 1.x 目录、服务配置、密钥、外部 CPA 配置及凭据到独立受保护存储，校验备份并演练恢复，再启动原服务供检测。确认有足够空间容纳新库、备份和临时文件。独立备份由操作者验证。用 root 运行已审阅的本地脚本，选 4。脚本从 GitHub 直连下载 [v2.0.2](https://github.com/cpamp-hq/cpamp/releases/tag/v2.0.2) native 包，以内置官方 SHA-256 校验后运行 [cpampctl migrate-from-v1](https://github.com/cpamp-hq/cpamp/blob/v2.0.2/bin/native/cpampctl.sh)。预演只生成计划，回车取消。
+- 核对源、目标和服务后输入 `MIGRATE-1-TO-2`。官方工具停服后执行实际 schema 预检、生成备份包、迁移到独立的 `/opt/cpamp/data`、对账并检查服务。保留原目录、输出的工具路径、备份和 `/var/lib/cpamp-v2-upgrade`。通过 SSH 本地转发访问 `http://127.0.0.1:18317/.well-known/cpamp-bootstrap/ui`，用原管理员密钥完成对账、选择 External、核验历史和路由后再激活并切换流量。不要执行 initialize。
+- 失败时先检查官方输出、服务状态和 manifest。若尚未生成状态，确认旧服务是否已由官方恢复。需要回退时先冻结流量，保留 v2 数据，按输出用已验证的工具执行 `sudo /实际路径/cpampctl migrate-from-v1 --state-dir /var/lib/cpamp-v2-upgrade --rollback`，核验旧服务和原库后恢复流量。回退不合并 v2 新写入。严禁让 1.x 打开 v2 库、手工并行启动或清空状态重试。后续 v2 使用官方更新机制。
+
+离线回归运行 `bash tests/offline.sh`。模拟下载和官方工具，无需运行真实服务。
+
 ## ✨ 功能特性
 
 ### 1. 全新一键安装部署
@@ -66,7 +76,8 @@ bash <(curl -fsSL https://gh.jasonzeng.dev/https://raw.githubusercontent.com/Gao
 1. 智能版本升级 (支持 CPA/CPAMP、动态包名匹配、空 Release 自动回退、备份/无备份模式)
 2. 全新一键安装 (支持 CPA 原生/守护、CPAMP 标准化安装、密钥大字报输出)
 3. 退出
-请选择操作 [1-3] (默认 1): 
+4. CPAMP 1.x → 2.0.2 原生 systemd 迁移（默认仅预演）
+请选择操作 [1-4] (默认 1):
 
 [升级子菜单]
 1. 升级全部 (CPA + CPAMP)
