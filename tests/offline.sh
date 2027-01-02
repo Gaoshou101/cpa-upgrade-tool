@@ -2,6 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cmp upgrade.sh manage.sh
+bash tests/cpa.sh
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 export T HOME=$T PATH="$T:$PATH"
@@ -11,7 +12,7 @@ cat > "$T/curl" <<'STUB'
 echo "$*" >> "$T/requests"
 case "$*" in
     *-sI*) exit 0 ;;
-    *native-v2_v2.0.2_linux_amd64.tar.gz*) cp "$T/archive" "${!#}" ;;
+    *native-v2_v2.0.4_linux_amd64.tar.gz*) cp "$T/archive" "${!#}" ;;
     *api.github.com/repos/cpamp-hq/cpamp/releases*) cat "$T/api" ;;
     *github.com/cpamp-hq/cpamp/releases/expanded_assets/v1.14.15) cat "$T/assets" ;;
     *github.com/cpamp-hq/cpamp/releases) cat "$T/list" ;;
@@ -28,7 +29,7 @@ def row(t,prefix,**kw):
     names=[f'{prefix}_{t}_linux_{a}.tar.gz' for a in ['amd64','arm64']]
     return dict(tag_name=t,assets=[dict(name=n,browser_download_url=f'{sys.argv[1]}/download/{t}/{n}') for n in names],**kw)
 p='cpa-manager-plus'
-print(json.dumps([row('v2.0.2','cpamp-native-v2'),row('v2.0.2','cpamp-slot'),row('v1.15.0',p,prerelease=True),row('v1.14.18',p,draft=True),row('v1.14.17-rc1',p),row('v1.14.16','cpamp-slot'),row('v1.14.15',p)]))
+print(json.dumps([row('v2.0.4','cpamp-native-v2'),row('v2.0.4','cpamp-slot'),row('v1.15.0',p,prerelease=True),row('v1.14.18',p,draft=True),row('v1.14.17-rc1',p),row('v1.14.16','cpamp-slot'),row('v1.14.15',p)]))
 PY
 for CPAMP_ARCH in amd64 arm64; do
     name="cpa-manager-plus_v1.14.15_linux_$CPAMP_ARCH.tar.gz"
@@ -38,10 +39,10 @@ for CPAMP_ARCH in amd64 arm64; do
     if valid_cpamp_asset v1.14.15 "$name" "$url.bad"; then exit 1; fi
 done
 [[ $(resolve_cpa_asset router-for-me/CLIProxyAPI amd64) == 'v8|cli_linux_amd64.tar.gz|ok|v8' ]]
-echo '[{"tag_name":"v2.0.2","assets":[]}]' > "$T/api"
+echo '[{"tag_name":"v2.0.4","assets":[]}]' > "$T/api"
 if resolve_cpamp_v1; then exit 1; fi
 : > "$T/api"
-for tag in v2.0.2 v1.15.0-rc1 v1.14.15; do
+for tag in v2.0.4 v1.15.0-rc1 v1.14.15; do
     echo "<section><a href=\"/$CPAMP_REPO/releases/tag/$tag\"></a></section>"
 done > "$T/list"
 echo "<a href=\"${url#https://github.com}\">" > "$T/assets"

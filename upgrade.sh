@@ -227,13 +227,13 @@ check_v1_service() {
 }
 
 fetch_native() {
-    local dir=$1 hash name="cpamp-native-v2_v2.0.2_linux_${CPAMP_ARCH}.tar.gz"
+    local dir=$1 hash name="cpamp-native-v2_v2.0.4_linux_${CPAMP_ARCH}.tar.gz"
     case $CPAMP_ARCH in
-        amd64) hash=3e23752235d1e5a712c12813f2505f082546ff23ebc3090602a4213104987e79 ;;
-        arm64) hash=257cb283350c4e837d765bed290fdabf59e262e19c0bce07f9b6c0a316ced9ce ;;
+        amd64) hash=04519157824f0a2724ba83f1155af410dd478efb20914881750b0b86a24aec1c ;;
+        arm64) hash=988721eab3e460b57f40c8fa0487fb1f0d0ab21125cdd148749644d02ea2a491 ;;
         *) return 1 ;;
     esac
-    curl -fsSL --proto '=https' -m 600 "$CPAMP_RELEASES/download/v2.0.2/$name" -o "$dir/native.tgz" || return 1
+    curl -fsSL --proto '=https' -m 600 "$CPAMP_RELEASES/download/v2.0.4/$name" -o "$dir/native.tgz" || return 1
     echo "$hash  $dir/native.tgz" | sha256sum -c - || return 1
     tar -xzf "$dir/native.tgz" -C "$dir" --no-same-owner || return 1
 }
@@ -274,6 +274,88 @@ guard_legacy() {
     fi
 }
 
+# 1.x 面板依赖 CPA 内置的 /v0/management。只接受已审阅的稳定发布及其原始字节。
+CPA_PIN=v8.1.44
+CPA_RELEASES=https://github.com/router-for-me/CLIProxyAPI/releases
+
+legacy_panel_present() {
+    local path
+    for path in "$HOME/cpa-manager-plus" "$HOME/cpa-manager" /root/cpa-manager-plus /opt/cpa-manager-plus \
+        /home/*/cpa-manager-plus /home/*/.config/systemd/user/cpa-manager-plus.service \
+        "$HOME/.config/systemd/user/cpa-manager-plus.service" /etc/systemd/{system,user}/cpa-manager-plus.service; do
+        [[ ! -e $path && ! -L $path ]] || return 0
+    done
+    command -v cpa-manager-plus >/dev/null || pgrep -f '(^|/)cpa-manager-plus([[:space:]]|$)' >/dev/null 2>&1 ||
+        systemctl --user cat cpa-manager-plus.service >/dev/null 2>&1 ||
+        systemctl cat cpa-manager-plus.service >/dev/null 2>&1
+}
+
+choose_cpa_channel() {
+    local answer
+    if [[ $1 == suite ]] || legacy_panel_present; then
+        echo legacy
+    else
+        read -r -p "确认没有本机或远端 CPAMP 1.x 依赖此 CPA，跟随最新版本？[y/N] " answer || return 1
+        if [[ $answer =~ ^[Yy]$ ]]; then echo latest; else echo legacy; fi
+    fi
+}
+
+pinned_cpa_name() {
+    local suffix=''
+    case $1 in
+        default) ;;
+        no-plugin) suffix=_no-plugin ;;
+        *) return 1 ;;
+    esac
+    echo "CLIProxyAPI_${CPA_PIN#v}_linux_${CPA_ARCH}${suffix}.tar.gz"
+}
+
+resolve_pinned_cpa() {
+    local name url json html
+    name=$(pinned_cpa_name "$1") || return 1
+    url="$CPA_RELEASES/download/$CPA_PIN/$name"
+    # 单独查询 tag，不依赖 latest 顺序或分页。有效 API 响应中的拒绝不可由 HTML 覆盖。
+    if command -v python3 >/dev/null &&
+       json=$(curl -fsSL -m 15 "https://api.github.com/repos/router-for-me/CLIProxyAPI/releases/tags/$CPA_PIN"); then
+        printf '%s' "$json" | python3 -c '
+import json,sys
+tag,name,url=sys.argv[1:]
+r=json.load(sys.stdin)
+ok=(r.get("tag_name")==tag and r.get("draft") is False and r.get("prerelease") is False
+    and any(a.get("name")==name and a.get("browser_download_url")==url for a in r.get("assets",[])))
+sys.exit(0 if ok else 1)
+' "$CPA_PIN" "$name" "$url" || return 1
+    else
+        html=$(curl -fsSL -m 15 "$CPA_RELEASES/expanded_assets/$CPA_PIN") || return 1
+        grep -Fq "href=\"${url#https://github.com}\"" <<< "$html" || return 1
+    fi
+    echo "$CPA_PIN|$name|$url|$CPA_PIN"
+}
+
+verify_cpa_archive() {
+    local hash
+    case "$CPA_ARCH:$1" in
+        amd64:default) hash=a9fc5695472932eb976ad43c9a413af4899682e14f9e007c5aec381714c04f91 ;;
+        amd64:no-plugin) hash=3f8c243e44d4e8b5ddca8850e232a39116206a8fbaa4c5e5e0bccc78e1d2e400 ;;
+        aarch64:default) hash=f9fd9d72860c5f0aa5dba92398a2f5473d6face2c814768e346285c82766b229 ;;
+        aarch64:no-plugin) hash=06b1dcab4b100b6f882480fa85cfb861a0a0b254c0b471089bb911870b1d3821 ;;
+        *) return 1 ;;
+    esac
+    printf '%s  %s\n' "$hash" "$2" | sha256sum -c -
+}
+
+download_cpa() {
+    local channel=$1 variant=$2 tag=$3 name=$4 url=$5 dir=$6
+    if [[ $channel == legacy ]]; then
+        [[ $tag == "$CPA_PIN" && $name == "$(pinned_cpa_name "$variant")" &&
+           $url == "$CPA_RELEASES/download/$CPA_PIN/$name" ]] || return 1
+        curl -fSL --proto '=https' --progress-bar "$url" -o "$dir/$name" &&
+            verify_cpa_archive "$variant" "$dir/$name"
+    else
+        [[ $channel == latest ]] && curl -fSL --progress-bar "${GH_PROXY}$url" -o "$dir/$name"
+    fi
+}
+
 # 动态解析 GitHub 最新拥有可用二进制包的 Release
 # 输出格式: RESOLVED_TAG|ASSET_NAME|DOWNLOAD_URL|FIRST_TAG
 resolve_cpa_asset() {
@@ -281,6 +363,11 @@ resolve_cpa_asset() {
     [[ $repo == router-for-me/CLIProxyAPI ]] || return 1
     local arch_regex="$2"
     local variant="${3:-default}"
+    case ${4:-latest} in
+        legacy) resolve_pinned_cpa "$variant"; return ;;
+        latest) ;;
+        *) return 1 ;;
+    esac
     local api_url="${GH_PROXY}https://api.github.com/repos/${repo}/releases?per_page=10"
     local result=""
 
@@ -466,18 +553,30 @@ install_cpa() {
     read -r -p "请输入 CPA 安装目录 (默认: $INSTALL_DIR): " USER_DIR
     INSTALL_DIR="${USER_DIR:-$INSTALL_DIR}"
     INSTALL_DIR="${INSTALL_DIR/#\~/$HOME}"
-    mkdir -p "$INSTALL_DIR"
-
+    local channel
+    channel=$(choose_cpa_channel "${1:-solo}") || return 1
+    if [[ $channel == legacy && -e $INSTALL_DIR/config.yaml ]]; then
+        log_err "目标已有配置，请使用升级菜单并核对管理密钥。"
+        return 1
+    fi
+    local existing
+    for existing in "$INSTALL_DIR"/{cli-proxy-api,cliproxyapi,CLIProxyAPI,version.txt} "$HOME/.config/systemd/user/cliproxyapi.service"; do
+        if [[ -e $existing || -L $existing ]]; then
+            log_err "发现已有 CPA，拒绝覆盖。请使用升级菜单。"
+            return 1
+        fi
+    done
+    if [[ $channel == legacy ]]; then log_info "为 CPAMP 1.x 锁定 CPA $CPA_PIN"; fi
     local VARIANT
     VARIANT=$(detect_cpa_asset_variant "$INSTALL_DIR")
     log_info "目标资产变体: $VARIANT ($( [ "$VARIANT" = "no-plugin" ] && echo "musl/OpenWrt 便携静态版" || echo "GLIBC 标准版，支持动态库插件" ))"
 
     # 获取最新拥有可用资产包的 Release
-    log_info "正在获取 CPA 最新可用 Release 版本与安装包..."
+    log_info "正在按所选通道获取 CPA 安装包..."
     local RESOLVED
-    RESOLVED=$(resolve_cpa_asset "router-for-me/CLIProxyAPI" "$ARCH_REGEX" "$VARIANT" || true)
+    RESOLVED=$(resolve_cpa_asset "router-for-me/CLIProxyAPI" "$ARCH_REGEX" "$VARIANT" "$channel" || true)
     if [ -z "$RESOLVED" ]; then
-        log_err "获取 CPA 最新可用安装包失败，请检查网络或 GitHub 状态！"
+        log_err "未找到所选通道的 CPA 安装包，已停止。"
         return 1
     fi
 
@@ -497,8 +596,8 @@ install_cpa() {
     TMP_DIR=$(mktemp -d)
 
     log_info "正在下载: $PKG_NAME ..."
-    if ! curl -fSL --progress-bar "${GH_PROXY}${DOWNLOAD_URL}" -o "$TMP_DIR/$PKG_NAME"; then
-        log_err "下载失败: $DOWNLOAD_URL"
+    if ! download_cpa "$channel" "$VARIANT" "$TAG" "$PKG_NAME" "$DOWNLOAD_URL" "$TMP_DIR"; then
+        log_err "下载或校验失败: $DOWNLOAD_URL"
         rm -rf "$TMP_DIR"
         return 1
     fi
@@ -513,6 +612,7 @@ install_cpa() {
         return 1
     fi
 
+    mkdir -p "$INSTALL_DIR"
     cp -f "$NEW_BIN" "$INSTALL_DIR/cli-proxy-api"
     chmod +x "$INSTALL_DIR/cli-proxy-api"
     echo "$CLEAN_VER" > "$INSTALL_DIR/version.txt"
@@ -528,7 +628,10 @@ install_cpa() {
         EXAMPLE_CONF=$(find "$TMP_DIR" -type f -name "config.example.yaml" | head -n 1 || true)
         if [ -n "$EXAMPLE_CONF" ] && [ -f "$EXAMPLE_CONF" ]; then
             cp "$EXAMPLE_CONF" "$INSTALL_DIR/config.yaml"
-            if grep -q "remote-management:" "$INSTALL_DIR/config.yaml"; then
+            if grep -q '^management:' "$INSTALL_DIR/config.yaml"; then
+                sed -i "/^management:/,/^  secret-key:/ s/^  secret-key:.*/  secret-key: \"$GEN_CPA_KEY\"/" "$INSTALL_DIR/config.yaml"
+                grep -Fqx "  secret-key: \"$GEN_CPA_KEY\"" "$INSTALL_DIR/config.yaml" || return 1
+            elif grep -q "^remote-management:" "$INSTALL_DIR/config.yaml"; then
                 sed -i "/remote-management:/,/secret-key:/ s/secret-key:.*/secret-key: \"$GEN_CPA_KEY\"/" "$INSTALL_DIR/config.yaml" || true
                 sed -i "/remote-management:/,/allow-remote:/ s/allow-remote:.*/allow-remote: true/" "$INSTALL_DIR/config.yaml" || true
             else
@@ -649,7 +752,8 @@ install_cpamp() {
 # 4.3 一键安装全部套件
 install_all() {
     log_step "准备安装全部套件 (CPA + CPAMP)"
-    install_cpa
+    guard_legacy || return 1
+    install_cpa suite
     install_cpamp
 
     # 汇总输出两大核心密钥
@@ -697,7 +801,7 @@ upgrade_cpa() {
     if [ -n "$PID_PATH" ]; then
         local EXE_LINK
         EXE_LINK=$(readlink -f "/proc/$PID_PATH/exe" 2>/dev/null || true)
-        if [ -f "$EXE_LINK" ]; then
+        if [[ -f $EXE_LINK && ${EXE_LINK##*/} =~ ^(cli-proxy-api|cliproxyapi|CLIProxyAPI)$ ]]; then
             CPA_BIN="$EXE_LINK"
             log_info "通过运行进程精准探测到 CPA: $CPA_BIN"
         fi
@@ -768,7 +872,15 @@ upgrade_cpa() {
     local VARIANT
     VARIANT=$(detect_cpa_asset_variant "$CPA_DIR")
     local LOCAL_VER
-    LOCAL_VER=$(get_local_cpa_version "$CPA_BIN" "$CPA_DIR")
+    local channel
+    channel=$(choose_cpa_channel "${2:-solo}") || return 1
+    if [[ $channel == legacy ]]; then log_info "为 CPAMP 1.x 锁定 CPA $CPA_PIN"; fi
+    # version.txt 可能滞后，禁止据此降级。
+    LOCAL_VER=$(get_local_cpa_version "$CPA_BIN")
+    if [[ ! $LOCAL_VER =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        log_err "无法从 CPA 二进制确认稳定版本，停止升级。"
+        return 1
+    fi
 
     log_info "CPA 目标文件: $CPA_BIN"
     log_info "CPA 所在目录: $CPA_DIR"
@@ -777,11 +889,11 @@ upgrade_cpa() {
     [ -n "$LOCAL_VER" ] && DISP_CPA_VER="v$LOCAL_VER"
     log_info "本地当前版本: $DISP_CPA_VER (变体: $VARIANT)"
 
-    log_info "正在获取 CPA 最新可用 Release 版本与资产包..."
+    log_info "正在按所选通道获取 CPA 资产包..."
     local RESOLVED
-    RESOLVED=$(resolve_cpa_asset "router-for-me/CLIProxyAPI" "$ARCH_REGEX" "$VARIANT" || true)
+    RESOLVED=$(resolve_cpa_asset "router-for-me/CLIProxyAPI" "$ARCH_REGEX" "$VARIANT" "$channel" || true)
     if [ -z "$RESOLVED" ]; then
-        log_err "获取 CPA 最新可用版本失败！"
+        log_err "未找到所选通道的 CPA 升级包，已停止。"
         return 1
     fi
 
@@ -795,7 +907,12 @@ upgrade_cpa() {
     if [ -n "$LATEST_TAG" ] && [ "$LATEST_TAG" != "$TAG" ]; then
         log_warn "上游最新 Release ($LATEST_TAG) 暂无预编译二进制包 (上游 Actions 编译失败或正在打包)，已自动回退至最新可用版本: $TAG"
     fi
-    log_info "CPA 最新可用版本: $TAG (资产包: $PKG_NAME)"
+    if [[ ! $CLEAN_VER =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+       [[ $(printf '%s\n' "$LOCAL_VER" "$CLEAN_VER" | sort -V | head -1) != "$LOCAL_VER" ]]; then
+        log_err "拒绝降级或未知目标版本 ($LOCAL_VER → $TAG)。如已有新版 CPA，请先规划面板迁移。"
+        return 1
+    fi
+    log_info "CPA 目标版本: $TAG (资产包: $PKG_NAME)"
 
     if [ -n "$LOCAL_VER" ] && [ "$LOCAL_VER" = "$CLEAN_VER" ]; then
         echo "$CLEAN_VER" > "$CPA_DIR/version.txt" 2>/dev/null || true
@@ -815,8 +932,8 @@ upgrade_cpa() {
     local TMP_DIR
     TMP_DIR=$(mktemp -d)
     log_info "正在下载: $PKG_NAME ..."
-    if ! curl -fSL --progress-bar "${GH_PROXY}${DOWNLOAD_URL}" -o "$TMP_DIR/$PKG_NAME"; then
-        log_err "下载失败: $DOWNLOAD_URL"
+    if ! download_cpa "$channel" "$VARIANT" "$TAG" "$PKG_NAME" "$DOWNLOAD_URL" "$TMP_DIR"; then
+        log_err "下载或校验失败: $DOWNLOAD_URL"
         rm -rf "$TMP_DIR"
         return 1
     fi
@@ -1108,7 +1225,7 @@ upgrade_cpamp() {
     TMP_DIR=$(mktemp -d)
     log_info "正在下载: $PKG_NAME ..."
     if ! curl -fSL --progress-bar "$DOWNLOAD_URL" -o "$TMP_DIR/$PKG_NAME"; then
-        log_err "下载失败: $DOWNLOAD_URL"
+        log_err "下载或校验失败: $DOWNLOAD_URL"
         rm -rf "$TMP_DIR"
         return 1
     fi
@@ -1278,7 +1395,7 @@ prompt_backup_choice() {
 
 menu_upgrade() {
     echo -e "\n${GREEN}---- 智能升级菜单 ----${NC}"
-    log_warn "CPAMP 1.x 依赖 /v0/management，升级 CPA 前请确认兼容性。保留旧 CPA 请选 3。"
+    log_warn "套件和检测到的 CPAMP 1.x 锁定 CPA $CPA_PIN，不自动降级。仅升级面板请选 3。"
     echo "1. 升级全部 (CPA + CPAMP 1.x)"
     echo "2. 仅升级 CLIProxyAPI (CPA)"
     echo "3. 仅升级 CPA Manager Plus (CPAMP)"
@@ -1291,7 +1408,7 @@ menu_upgrade() {
             local DO_BACKUP
             DO_BACKUP=$(prompt_backup_choice "全部 (CPA + CPAMP)")
             guard_legacy || return 1
-            upgrade_cpa "$DO_BACKUP"
+            upgrade_cpa "$DO_BACKUP" suite
             upgrade_cpamp "$DO_BACKUP"
             ;;
         2)
@@ -1348,7 +1465,7 @@ main() {
     echo "1. 智能版本升级 (支持 CPA/CPAMP、动态包名匹配、空 Release 自动回退、备份/无备份模式)"
     echo "2. 全新一键安装 (支持 CPA 原生/守护、CPAMP 标准化安装、密钥大字报输出)"
     echo "3. 退出"
-    echo "4. CPAMP 1.x → 2.0.2 原生 systemd 迁移（默认仅预演）"
+    echo "4. CPAMP 1.x → 2.0.4 原生 systemd 迁移（默认仅预演）"
     read -r -p "请选择操作 [1-4] (默认 1): " main_choice
     main_choice="${main_choice:-1}"
 
